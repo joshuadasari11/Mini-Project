@@ -147,9 +147,8 @@ HostTelemetry queryLiveHostTelemetry() {
 }
 
 std::vector<WorkerNode> buildClusterFromRealLaptop(const HostTelemetry& host) {
-    // Allocate a practical fraction (e.g., 50%) of currently available physical RAM across 3 worker nodes
     unsigned long long poolRamMb = (host.availPhysMb > 512ULL) ? (host.availPhysMb / 2ULL) : 256ULL;
-    if (poolRamMb > 4096ULL) poolRamMb = 4096ULL; // Safety cap for demo pool
+    if (poolRamMb > 4096ULL) poolRamMb = 4096ULL;
 
     int w1Ram = static_cast<int>(poolRamMb / 4ULL);
     int w2Ram = static_cast<int>(poolRamMb / 4ULL);
@@ -170,7 +169,33 @@ std::vector<WorkerNode> buildClusterFromRealLaptop(const HostTelemetry& host) {
     };
 }
 
+bool ensureAllocationLogsTable() {
+    if (!gMySqlConn || !fn_mysql_query) return false;
+    const char* createSql =
+        "CREATE TABLE IF NOT EXISTS allocation_logs ("
+        "  id INT AUTO_INCREMENT PRIMARY KEY,"
+        "  workload_id INT NOT NULL,"
+        "  dep_workload_id INT NOT NULL DEFAULT 0,"
+        "  node_id INT NOT NULL,"
+        "  req_cpu INT NOT NULL,"
+        "  req_ram INT NOT NULL,"
+        "  rtt_ms DOUBLE NOT NULL DEFAULT 0.0,"
+        "  stage VARCHAR(32) NOT NULL,"
+        "  status VARCHAR(32) NOT NULL,"
+        "  worker_reply VARCHAR(255) NOT NULL,"
+        "  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP"
+        ")";
+    if (fn_mysql_query(gMySqlConn, createSql) != 0) {
+        std::cerr << "[DBMS] Failed to ensure allocation_logs table: "
+                  << (fn_mysql_error ? fn_mysql_error(gMySqlConn) : "query error") << "\n";
+        return false;
+    }
+    return true;
+}
+
 bool loadMySqlRuntime() {
+    SetDllDirectoryA("C:\\wamp64\\bin\\mysql\\mysql8.3.0\\bin");
+
     const char* candidatePaths[] = {
         "libmysql.dll",
         "C:\\wamp64\\bin\\mysql\\mysql8.3.0\\lib\\libmysql.dll",
@@ -189,7 +214,8 @@ bool loadMySqlRuntime() {
     }
 
     if (!gMySqlDll) {
-        std::cout << "[DBMS] libmysql.dll not loaded; running in memory-only mode.\n";
+        std::cout << "[DBMS] libmysql.dll not loaded (GetLastError=" << GetLastError()
+                  << "); running in memory-only mode.\n";
         return false;
     }
 
@@ -199,7 +225,7 @@ bool loadMySqlRuntime() {
     fn_mysql_close = reinterpret_cast<pfn_mysql_close>(GetProcAddress(gMySqlDll, "mysql_close"));
     fn_mysql_error = reinterpret_cast<pfn_mysql_error>(GetProcAddress(gMySqlDll, "mysql_error"));
 
-    if (!fn_mysql_init || !fn_mysql_real_connect || !fn_mysql_query || !fn_mysql_close) {
+    if (!fn_mysql_init || !fn_mysql_real_connect || !fn_mysql_query || !fn_mysql_close || !fn_mysql_error) {
         std::cerr << "[DBMS] Failed to resolve MySQL symbols (check x86 vs x64 match).\n";
         FreeLibrary(gMySqlDll);
         gMySqlDll = nullptr;
@@ -215,8 +241,14 @@ bool loadMySqlRuntime() {
 
     if (!fn_mysql_real_connect(gMySqlConn, "127.0.0.1", dbUser, dbPass, dbName, 3306, nullptr, 0)) {
         std::cerr << "[DBMS] MySQL connection skipped ("
-                  << (fn_mysql_error ? fn_mysql_error(gMySqlConn) : "unavailable")
+                  << fn_mysql_error(gMySqlConn)
                   << ") -> memory-only mode.\n";
+        fn_mysql_close(gMySqlConn);
+        gMySqlConn = nullptr;
+        return false;
+    }
+
+    if (!ensureAllocationLogsTable()) {
         fn_mysql_close(gMySqlConn);
         gMySqlConn = nullptr;
         return false;
@@ -253,7 +285,13 @@ void logAllocationTxLocked(int wlId, int depWlId, int nodeId, int reqCpu, int re
                            double rttMs, const std::string& stage, const std::string& status,
                            const std::string& reply) {
     if (!gDbReady || !gMySqlConn || !fn_mysql_query) return;
-    if (fn_mysql_query(gMySqlConn, "START TRANSACTION") != 0) return;
+
+    if (fn_mysql_query(gMySqlConn, "START TRANSACTION") != 0) {
+        std::cerr << "\n[DBMS TX] START TRANSACTION failed for WL " << wlId << ": "
+                  << (fn_mysql_error ? fn_mysql_error(gMySqlConn) : "unknown") << "\n> ";
+        std::cerr.flush();
+        return;
+    }
 
     std::ostringstream sql;
     sql << "INSERT INTO allocation_logs "
@@ -269,11 +307,20 @@ void logAllocationTxLocked(int wlId, int depWlId, int nodeId, int reqCpu, int re
         << escapeSql(reply) << "')";
 
     if (fn_mysql_query(gMySqlConn, sql.str().c_str()) != 0) {
+        std::string errMsg = fn_mysql_error ? fn_mysql_error(gMySqlConn) : "insert failed";
         fn_mysql_query(gMySqlConn, "ROLLBACK");
+        std::cerr << "\n[DBMS TX] ROLLBACK on WL " << wlId << " (" << stage << "/" << status
+                  << "): " << errMsg << "\n> ";
+        std::cerr.flush();
         return;
     }
+
     if (fn_mysql_query(gMySqlConn, "COMMIT") != 0) {
+        std::string errMsg = fn_mysql_error ? fn_mysql_error(gMySqlConn) : "commit failed";
         fn_mysql_query(gMySqlConn, "ROLLBACK");
+        std::cerr << "\n[DBMS TX] COMMIT failed -> ROLLBACK on WL " << wlId << ": "
+                  << errMsg << "\n> ";
+        std::cerr.flush();
     }
 }
 
@@ -348,13 +395,23 @@ bool isBestCandidateForWorkerLocked(const Workload& wl,
     return bestNodeIndex == static_cast<int>(workerIndex);
 }
 
-bool anyNodeCanFitLocked(const Workload& wl, const std::vector<WorkerNode>& cluster) {
+bool anyIdleNodeCanRunLocked(const Workload& wl, const std::vector<WorkerNode>& cluster) {
     for (const auto& n : cluster) {
-        if (n.connected && n.freeCpu >= wl.reqCpu && n.freeRamMb >= wl.reqRamMb) {
+        if (n.connected && n.activeWlId == 0 &&
+            n.freeCpu >= wl.reqCpu && n.freeRamMb >= wl.reqRamMb) {
             return true;
         }
     }
     return false;
+}
+
+bool exceedsTotalClusterCapacityLocked(const Workload& wl, const std::vector<WorkerNode>& cluster) {
+    for (const auto& n : cluster) {
+        if (n.connected && n.totalCpu >= wl.reqCpu && n.totalRamMb >= wl.reqRamMb) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool sendAll(SOCKET sock, const std::string& data) {
@@ -389,19 +446,30 @@ DWORD parsePidFromReply(const std::string& reply) {
     return static_cast<DWORD>(std::strtoul(val.c_str(), nullptr, 10));
 }
 
-bool connectWorker(WorkerNode& node) {
-    if (node.connected && node.persistentSock != INVALID_SOCKET) return true;
-
+bool tryConnectLoopback(int port, SOCKET& outSock) {
+    outSock = INVALID_SOCKET;
     SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (sock == INVALID_SOCKET) return false;
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
-    addr.sin_port = htons(static_cast<u_short>(node.port));
+    addr.sin_port = htons(static_cast<u_short>(port));
 
     if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
         closesocket(sock);
+        return false;
+    }
+
+    outSock = sock;
+    return true;
+}
+
+bool connectWorker(WorkerNode& node) {
+    if (node.connected && node.persistentSock != INVALID_SOCKET) return true;
+
+    SOCKET sock = INVALID_SOCKET;
+    if (!tryConnectLoopback(node.port, sock)) {
         node.connected = false;
         node.persistentSock = INVALID_SOCKET;
         return false;
@@ -412,8 +480,9 @@ bool connectWorker(WorkerNode& node) {
     return true;
 }
 
-void printClusterStatusLocked(const std::vector<WorkerNode>& cluster, size_t queuedCount) {
-    HostTelemetry liveHost = queryLiveHostTelemetry();
+void printClusterStatusLocked(const HostTelemetry& liveHost,
+                              const std::vector<WorkerNode>& cluster,
+                              size_t queuedCount) {
     int totalCpuAll = 0, usedCpuAll = 0;
     int totalRamAll = 0, usedRamAll = 0;
 
@@ -459,6 +528,7 @@ DWORD WINAPI workerDispatcherProc(LPVOID param) {
         SOCKET sock = INVALID_SOCKET;
         int workerId = 0;
         int workerPort = 0;
+        bool needConnect = false;
         bool claimed = false;
 
         {
@@ -466,36 +536,75 @@ DWORD WINAPI workerDispatcherProc(LPVOID param) {
             WorkerNode& node = cluster[idx];
             workerId = node.id;
             workerPort = node.port;
+            needConnect = (!node.connected || node.persistentSock == INVALID_SOCKET) && (node.activeWlId == 0);
+        }
 
-            if (!node.connected) {
-                connectWorker(node);
+        if (needConnect && gRunning.load()) {
+            SOCKET connectedSock = INVALID_SOCKET;
+            bool ok = tryConnectLoopback(workerPort, connectedSock);
+            LockGuardCS lock(&gStateCs);
+            WorkerNode& node = cluster[idx];
+            if (ok && gRunning.load() && !node.connected && node.persistentSock == INVALID_SOCKET) {
+                node.persistentSock = connectedSock;
+                node.connected = true;
+            } else if (connectedSock != INVALID_SOCKET) {
+                closesocket(connectedSock);
             }
+        }
+
+        {
+            LockGuardCS lock(&gStateCs);
+            WorkerNode& node = cluster[idx];
 
             if (node.connected && node.activeWlId == 0 && !pq.empty()) {
                 Workload topWl = pq.top();
-                if (!anyNodeCanFitLocked(topWl, cluster)) {
+                if (exceedsTotalClusterCapacityLocked(topWl, cluster)) {
                     pq.pop();
                     node.rejectedCount++;
                     logAllocationTxLocked(topWl.id, topWl.ipcDependencyId, workerId,
                                           topWl.reqCpu, topWl.reqRamMb, 0.0,
-                                          "DISPATCHED", "REJECTED", "Insufficient real capacity");
+                                          "DISPATCHED", "REJECTED", "Exceeds total worker capacity");
                     std::cout << "\n[REJECTED] WL " << topWl.id << " (CPU=" << topWl.reqCpu
-                              << ", RAM=" << topWl.reqRamMb << " MB) exceeds available pool.\n> ";
+                              << ", RAM=" << topWl.reqRamMb << " MB) exceeds worker pool limits.\n> ";
                     std::cout.flush();
-                } else if (isBestCandidateForWorkerLocked(topWl, idx, cluster, placementHistory, true)) {
-                    wl = topWl;
-                    pq.pop();
-                    node.freeCpu -= wl.reqCpu;
-                    node.freeRamMb -= wl.reqRamMb;
-                    node.activeWlId = wl.id;
-                    node.activeChildPid = 0;
-                    placementHistory.push_back({wl.id, node.id});
-                    sock = node.persistentSock;
-                    claimed = true;
+                } else {
+                    std::vector<Workload> skipped;
+                    Workload chosen{};
+                    bool foundRunnable = false;
 
-                    logAllocationTxLocked(wl.id, wl.ipcDependencyId, workerId,
-                                          wl.reqCpu, wl.reqRamMb, 0.0,
-                                          "DISPATCHED", "OK", "Sent to worker");
+                    while (!pq.empty()) {
+                        Workload cand = pq.top();
+                        pq.pop();
+                        if (anyIdleNodeCanRunLocked(cand, cluster)) {
+                            chosen = cand;
+                            foundRunnable = true;
+                            break;
+                        }
+                        skipped.push_back(cand);
+                    }
+
+                    for (const auto& item : skipped) {
+                        pq.push(item);
+                    }
+
+                    if (foundRunnable) {
+                        if (isBestCandidateForWorkerLocked(chosen, idx, cluster, placementHistory, true)) {
+                            wl = chosen;
+                            node.freeCpu -= wl.reqCpu;
+                            node.freeRamMb -= wl.reqRamMb;
+                            node.activeWlId = wl.id;
+                            node.activeChildPid = 0;
+                            placementHistory.push_back({wl.id, node.id});
+                            sock = node.persistentSock;
+                            claimed = true;
+
+                            logAllocationTxLocked(wl.id, wl.ipcDependencyId, workerId,
+                                                  wl.reqCpu, wl.reqRamMb, 0.0,
+                                                  "DISPATCHED", "OK", "Sent to worker");
+                        } else {
+                            pq.push(chosen);
+                        }
+                    }
                 }
             }
         }
@@ -621,8 +730,9 @@ int main() {
             gRunning.store(false);
             break;
         } else if (cmd == "status") {
+            HostTelemetry snap = queryLiveHostTelemetry();
             LockGuardCS lock(&gStateCs);
-            printClusterStatusLocked(cluster, pq.size());
+            printClusterStatusLocked(snap, cluster, pq.size());
         } else if (cmd == "sample") {
             HostTelemetry snap = queryLiveHostTelemetry();
             int sampledCpu = std::max(1, static_cast<int>((snap.cpuBusyPct / 100.0) * snap.logicalCpus / 2.0));
